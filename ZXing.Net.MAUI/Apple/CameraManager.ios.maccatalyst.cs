@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.Versioning;
+using System.Threading;
 using System.Threading.Tasks;
 using UIKit;
 using MSize = Microsoft.Maui.Graphics.Size;
@@ -38,16 +39,22 @@ namespace ZXing.Net.Maui
 			}
 		}
 
-		AVCaptureSession captureSession;
+		// Serialize teardown and startup even when MAUI replaces the handler and its manager.
+		static readonly DispatchQueue sessionQueue = new("ZXing.CameraSession");
+
+		readonly AVCaptureSession captureSession = new()
+		{
+			SessionPreset = AVCaptureSession.Preset640x480
+		};
 		AVCaptureDevice captureDevice;
 		AVCaptureInput captureInput = null;
 		PreviewView view;
 		AVCaptureVideoDataOutput videoDataOutput;
-		AVCaptureVideoPreviewLayer videoPreviewLayer;
 		CaptureDelegate captureDelegate;
 		DispatchQueue dispatchQueue;
 		CameraConfiguration? appliedConfiguration;
 		bool isConnected;
+		int connectionGeneration;
 		Dictionary<NSString, MSize> Resolutions => new()
 		{
 			{ AVCaptureSession.Preset352x288, new MSize(352, 288) },
@@ -60,13 +67,10 @@ namespace ZXing.Net.Maui
 
 		public NativePlatformCameraPreviewView CreateNativeView()
 		{
-			captureSession = new AVCaptureSession
+			var videoPreviewLayer = new AVCaptureVideoPreviewLayer(captureSession)
 			{
-				SessionPreset = AVCaptureSession.Preset640x480
+				VideoGravity = AVLayerVideoGravity.ResizeAspectFill
 			};
-
-			videoPreviewLayer = new AVCaptureVideoPreviewLayer(captureSession);
-			videoPreviewLayer.VideoGravity = AVLayerVideoGravity.ResizeAspectFill;
 
 			view = new PreviewView(videoPreviewLayer);
 
@@ -75,11 +79,19 @@ namespace ZXing.Net.Maui
 
 		public void Connect()
 		{
-			if (isConnected)
+			view?.StartObservingOrientationChanges();
+			var configuration = Configuration;
+			var zoomFactor = ZoomFactor;
+			var generation = Volatile.Read(ref connectionGeneration);
+			sessionQueue.DispatchAsync(() => ConnectSession(configuration, zoomFactor, generation));
+		}
+
+		void ConnectSession(CameraConfiguration configuration, float zoomFactor, int generation)
+		{
+			if (isConnected || generation != Volatile.Read(ref connectionGeneration))
 				return;
 
 			isConnected = true;
-			view?.StartObservingOrientationChanges();
 
 			if (videoDataOutput == null)
 			{
@@ -111,26 +123,41 @@ namespace ZXing.Net.Maui
 				videoDataOutput.SetSampleBufferDelegate(captureDelegate, dispatchQueue);
 			}
 
-			UpdateCamera(startIfStopped: true);
+			UpdateCamera(configuration, zoomFactor, generation, startIfStopped: true);
 		}
 
 		public void UpdateCamera()
-			=> UpdateCamera(startIfStopped: false);
-
-		void UpdateCamera(bool startIfStopped)
 		{
-			if (captureSession != null && isConnected)
+			var configuration = Configuration;
+			var zoomFactor = ZoomFactor;
+			var generation = Volatile.Read(ref connectionGeneration);
+			sessionQueue.DispatchAsync(() => UpdateCamera(configuration, zoomFactor, generation, startIfStopped: false));
+		}
+
+		void UpdateCamera(CameraConfiguration configuration, float zoomFactor, int generation, bool startIfStopped)
+		{
+			if (!isConnected || generation != Volatile.Read(ref connectionGeneration))
+				return;
+
+			var hasInput = ContainsReference(captureSession.Inputs, captureInput);
+			var hasOutput = ContainsReference(captureSession.Outputs, videoDataOutput);
+			if (RequiresCameraConfiguration(appliedConfiguration, configuration, hasInput, hasOutput))
 			{
-				var configuration = Configuration;
-				var hasInput = ContainsReference(captureSession.Inputs, captureInput);
-				var hasOutput = ContainsReference(captureSession.Outputs, videoDataOutput);
-
-				if (!RequiresCameraConfiguration(appliedConfiguration, configuration, hasInput, hasOutput))
+				var device = SelectCaptureDevice(configuration);
+				if (device is null)
 				{
-					if (startIfStopped && !captureSession.Running)
-						captureSession.StartRunning();
+					Console.WriteLine("No camera capture device is available.");
+					return;
+				}
 
-					ApplyZoomFactor();
+				var preset = SelectResolutionPreset(device, configuration.CameraResolutionSelector);
+				if (generation != Volatile.Read(ref connectionGeneration))
+					return;
+
+				var input = AVCaptureDeviceInput.FromDevice(device);
+				if (input == null)
+				{
+					Console.WriteLine("Could not create camera input.");
 					return;
 				}
 
@@ -138,94 +165,40 @@ namespace ZXing.Net.Maui
 				try
 				{
 					if (!hasOutput)
+					{
+						if (!captureSession.CanAddOutput(videoDataOutput))
+						{
+							input.Dispose();
+							Console.WriteLine("Could not add video output to the camera session.");
+							return;
+						}
+
 						captureSession.AddOutput(videoDataOutput);
-
-					// Cleanup old input
-					if (captureInput != null)
-					{
-						if (hasInput)
-							captureSession.RemoveInput(captureInput);
-
-						captureInput.Dispose();
-						captureInput = null;
 					}
 
-					// Cleanup old device
-					if (captureDevice != null)
+					if (hasInput)
+						captureSession.RemoveInput(captureInput);
+
+					if (!captureSession.CanAddInput(input))
 					{
-						captureDevice.Dispose();
-						captureDevice = null;
-					}
+						if (hasInput && captureSession.CanAddInput(captureInput))
+							captureSession.AddInput(captureInput);
 
-					// If a specific camera is selected, use it
-					if (SelectedCamera != null)
-					{
-						captureDevice = AVCaptureDevice.GetDefaultDevice(AVMediaTypes.Video);
-						var discoverySession = AVCaptureDeviceDiscoverySession.Create(CaptureDevices(), AVMediaTypes.Video, AVCaptureDevicePosition.Unspecified);
-						foreach (var device in discoverySession.Devices)
-						{
-							if (device.UniqueID == SelectedCamera.DeviceId)
-							{
-								captureDevice = device;
-								break;
-							}
-						}
-					}
-					else
-					{
-						var discoverySession = AVCaptureDeviceDiscoverySession.Create(CaptureDevices(), AVMediaTypes.Video, AVCaptureDevicePosition.Unspecified);
-						
-						// Prioritize cameras suitable for barcode scanning
-						AVCaptureDevice selectedDevice = null;
-						AVCaptureDevice fallbackDevice = null;
-
-						foreach (var device in discoverySession.Devices)
-						{
-							// Skip depth-only cameras (TrueDepth, LiDAR) as they're not suitable for barcode scanning
-							if (device.DeviceType == AVCaptureDeviceType.BuiltInTrueDepthCamera ||
-								device.DeviceType == AVCaptureDeviceType.BuiltInLiDarDepthCamera)
-								continue;
-
-							var isCorrectPosition = (CameraLocation == CameraLocation.Front && device.Position == AVCaptureDevicePosition.Front) ||
-													(CameraLocation == CameraLocation.Rear && device.Position == AVCaptureDevicePosition.Back);
-
-							if (isCorrectPosition)
-							{
-								// Prefer multi-camera systems (Dual, Triple, DualWide) - these are the main cameras on modern iPhones
-								if (device.DeviceType == AVCaptureDeviceType.BuiltInDualCamera ||
-									device.DeviceType == AVCaptureDeviceType.BuiltInTripleCamera ||
-									device.DeviceType == AVCaptureDeviceType.BuiltInDualWideCamera)
-								{
-									selectedDevice = device;
-									break; // Multi-camera systems are ideal for barcode scanning
-								}
-								// Wide-angle is a good standard camera
-								else if (device.DeviceType == AVCaptureDeviceType.BuiltInWideAngleCamera && selectedDevice == null)
-								{
-									selectedDevice = device;
-								}
-								// Avoid ultra-wide and telephoto, but keep as last resort fallback
-								else if (fallbackDevice == null)
-								{
-									fallbackDevice = device;
-								}
-							}
-						}
-
-						// Use selected device, or fallback if nothing better was found
-						captureDevice = selectedDevice ?? fallbackDevice;
-
-						if (captureDevice == null)
-							captureDevice = AVCaptureDevice.GetDefaultDevice(AVMediaTypes.Video);
-					}
-
-					if (captureDevice is null)
+						input.Dispose();
+						Console.WriteLine("Could not add camera input to the camera session.");
 						return;
+					}
 
-					captureInput = new AVCaptureDeviceInput(captureDevice, out var err);
+					captureSession.AddInput(input);
+					captureInput?.Dispose();
+					captureInput = input;
 
-					captureSession.AddInput(captureInput);
-					ApplySelectedResolution();
+					if (!ReferenceEquals(captureDevice, device))
+						captureDevice?.Dispose();
+					captureDevice = device;
+
+					if (preset != null && captureSession.CanSetSessionPreset(preset))
+						captureSession.SessionPreset = preset;
 					appliedConfiguration = configuration;
 
 #if IOS
@@ -243,19 +216,50 @@ namespace ZXing.Net.Maui
 				{
 					captureSession.CommitConfiguration();
 				}
-
-				if (startIfStopped && !captureSession.Running)
-					captureSession.StartRunning();
-
-				ApplyZoomFactor();
 			}
+
+			if (startIfStopped && generation == Volatile.Read(ref connectionGeneration) && !captureSession.Running)
+				captureSession.StartRunning();
+
+			ApplyZoomFactor(zoomFactor);
 		}
 
-		partial void ApplyCameraOptions()
+		static AVCaptureDevice SelectCaptureDevice(CameraConfiguration configuration)
 		{
-			if (captureSession != null && captureDevice != null)
-				UpdateCamera();
+			using var discoverySession = AVCaptureDeviceDiscoverySession.Create(CaptureDevices(), AVMediaTypes.Video, AVCaptureDevicePosition.Unspecified);
+
+			if (configuration.SelectedCameraDeviceId != null)
+				return discoverySession.Devices.FirstOrDefault(device => device.UniqueID == configuration.SelectedCameraDeviceId)
+					?? AVCaptureDevice.GetDefaultDevice(AVMediaTypes.Video);
+
+			AVCaptureDevice wideAngleDevice = null;
+			AVCaptureDevice fallbackDevice = null;
+			var position = configuration.CameraLocation == CameraLocation.Front
+				? AVCaptureDevicePosition.Front
+				: AVCaptureDevicePosition.Back;
+
+			foreach (var device in discoverySession.Devices)
+			{
+				if (device.Position != position ||
+					device.DeviceType == AVCaptureDeviceType.BuiltInTrueDepthCamera ||
+					device.DeviceType == AVCaptureDeviceType.BuiltInLiDarDepthCamera)
+					continue;
+
+				if (device.DeviceType == AVCaptureDeviceType.BuiltInDualCamera ||
+					device.DeviceType == AVCaptureDeviceType.BuiltInTripleCamera ||
+					device.DeviceType == AVCaptureDeviceType.BuiltInDualWideCamera)
+					return device;
+
+				if (device.DeviceType == AVCaptureDeviceType.BuiltInWideAngleCamera)
+					wideAngleDevice ??= device;
+				else
+					fallbackDevice ??= device;
+			}
+
+			return wideAngleDevice ?? fallbackDevice ?? AVCaptureDevice.GetDefaultDevice(AVMediaTypes.Video);
 		}
+
+		partial void ApplyCameraOptions() => UpdateCamera();
 
 		private static partial bool ShouldApplyPlatformCameraOptions(CameraManagerOptions currentOptions, CameraManagerOptions nextOptions)
 			=> false;
@@ -272,39 +276,42 @@ namespace ZXing.Net.Maui
 		}
 #endif
 
-		void ApplySelectedResolution()
+		NSString SelectResolutionPreset(AVCaptureDevice device, CameraResolutionSelectorDelegate selector)
 		{
 			var supportedPresets = Resolutions
-				.Where(resolution => captureDevice.SupportsAVCaptureSessionPreset(resolution.Key))
+				.Where(resolution => device.SupportsAVCaptureSessionPreset(resolution.Key))
 				.ToList();
 
 			if (supportedPresets.Count == 0)
-				return;
+				return null;
 
-			var selectedResolution = SelectResolution(supportedPresets.Select(resolution => new CameraResolution((int)resolution.Value.Width, (int)resolution.Value.Height)).ToList());
-			var selectedPreset = supportedPresets
+			var selectedResolution = SelectResolution(selector, supportedPresets.Select(resolution => new CameraResolution((int)resolution.Value.Width, (int)resolution.Value.Height)).ToList());
+			return supportedPresets
 				.OrderBy(resolution => Distance(resolution.Value, selectedResolution))
 				.First()
 				.Key;
-
-			if (captureSession.CanSetSessionPreset(selectedPreset))
-				captureSession.SessionPreset = selectedPreset;
 		}
 
-		CameraResolution SelectResolution(IReadOnlyList<CameraResolution> availableResolutions)
+		static CameraResolution SelectResolution(CameraResolutionSelectorDelegate selector, IReadOnlyList<CameraResolution> availableResolutions)
 		{
-			if (Options.CameraResolutionSelector == null)
-				return new CameraResolution(640, 480);
+			var resolution = new CameraResolution(640, 480);
+			if (selector != null)
+			{
+				// Preserve the callback's UI-thread context without holding a session configuration open.
+				DispatchQueue.MainQueue.DispatchSync(() =>
+				{
+					try
+					{
+						resolution = selector(availableResolutions) ?? resolution;
+					}
+					catch (Exception ex)
+					{
+						System.Diagnostics.Debug.WriteLine($"Camera resolution selector failed: {ex.Message}");
+					}
+				});
+			}
 
-			try
-			{
-				return Options.CameraResolutionSelector(availableResolutions) ?? new CameraResolution(640, 480);
-			}
-			catch (Exception ex)
-			{
-				System.Diagnostics.Debug.WriteLine($"Camera resolution selector failed: {ex.Message}");
-				return new CameraResolution(640, 480);
-			}
+			return resolution;
 		}
 
 		static double Distance(MSize availableResolution, CameraResolution selectedResolution)
@@ -336,39 +343,42 @@ namespace ZXing.Net.Maui
 
 		public void Disconnect()
 		{
-			isConnected = false;
+			// Invalidate queued setup immediately; the session queue still owns native teardown.
+			Interlocked.Increment(ref connectionGeneration);
 			view?.StopObservingOrientationChanges();
-
-			if (captureSession != null)
-			{
-				if (captureSession.Running)
-					captureSession.StopRunning();
-
-				if (ContainsReference(captureSession.Outputs, videoDataOutput))
-				{
-					captureSession.RemoveOutput(videoDataOutput);
-				}
-
-				// Cleanup old input
-				if (captureInput != null && captureSession.Inputs.Length > 0 && captureSession.Inputs.Contains(captureInput))
-				{
-					captureSession.RemoveInput(captureInput);
-					captureInput.Dispose();
-					captureInput = null;
-				}
-
-				// Cleanup old device
-				if (captureDevice != null)
-				{
-					captureDevice.Dispose();
-					captureDevice = null;
-				}
-
-				appliedConfiguration = null;
-			}
+			sessionQueue.DispatchAsync(DisconnectSession);
 		}
 
-		public void UpdateTorch(bool on)
+		void DisconnectSession()
+		{
+			if (!isConnected)
+				return;
+
+			isConnected = false;
+
+			if (captureSession.Running)
+				captureSession.StopRunning();
+
+			if (ContainsReference(captureSession.Outputs, videoDataOutput))
+				captureSession.RemoveOutput(videoDataOutput);
+
+			if (captureInput != null)
+			{
+				if (captureSession.Inputs.Contains(captureInput))
+					captureSession.RemoveInput(captureInput);
+
+				captureInput.Dispose();
+				captureInput = null;
+			}
+
+			captureDevice?.Dispose();
+			captureDevice = null;
+			appliedConfiguration = null;
+		}
+
+		public void UpdateTorch(bool on) => sessionQueue.DispatchAsync(() => ApplyTorch(on));
+
+		void ApplyTorch(bool on)
 		{
 			if (captureDevice != null && captureDevice.HasTorch && captureDevice.TorchAvailable)
 			{
@@ -391,6 +401,12 @@ namespace ZXing.Net.Maui
 
 		partial void ApplyZoomFactor()
 		{
+			var zoomFactor = ZoomFactor;
+			sessionQueue.DispatchAsync(() => ApplyZoomFactor(zoomFactor));
+		}
+
+		void ApplyZoomFactor(float zoomFactor)
+		{
 			if (captureDevice == null)
 				return;
 
@@ -400,7 +416,7 @@ namespace ZXing.Net.Maui
 			if (maxZoomFactor < minZoomFactor)
 				maxZoomFactor = minZoomFactor;
 
-			var normalizedZoomFactor = ZoomFactor * (maxZoomFactor - minZoomFactor) + minZoomFactor;
+			var normalizedZoomFactor = zoomFactor * (maxZoomFactor - minZoomFactor) + minZoomFactor;
 			if (normalizedZoomFactor < minZoomFactor)
 				normalizedZoomFactor = minZoomFactor;
 			else if (normalizedZoomFactor > maxZoomFactor)
@@ -411,6 +427,9 @@ namespace ZXing.Net.Maui
 		}
 
 		public void Focus(Microsoft.Maui.Graphics.Point point)
+			=> sessionQueue.DispatchAsync(() => ApplyFocus(point));
+
+		void ApplyFocus(Microsoft.Maui.Graphics.Point point)
 		{
 			if (captureDevice == null)
 				return;
@@ -446,7 +465,9 @@ namespace ZXing.Net.Maui
 			}
 		}
 
-		public void AutoFocus()
+		public void AutoFocus() => sessionQueue.DispatchAsync(ApplyAutoFocus);
+
+		void ApplyAutoFocus()
 		{
 			if (captureDevice == null)
 				return;
@@ -463,10 +484,7 @@ namespace ZXing.Net.Maui
 			});
 		}
 
-		public void Dispose()
-		{
-			view?.StopObservingOrientationChanges();
-		}
+		public void Dispose() => Disconnect();
 
 		static AVCaptureDeviceType[] CaptureDevices()
 		{
@@ -477,13 +495,13 @@ namespace ZXing.Net.Maui
 				AVCaptureDeviceType.BuiltInDualCamera
 			];
 
-			if (UIDevice.CurrentDevice.CheckSystemVersion(11, 1))
+			if (OperatingSystem.IsIOSVersionAtLeast(11, 1) || OperatingSystem.IsMacCatalystVersionAtLeast(11, 1))
 			{
 				deviceTypes = [.. deviceTypes,
 				AVCaptureDeviceType.BuiltInTrueDepthCamera];
 			}
 
-			if (UIDevice.CurrentDevice.CheckSystemVersion(13, 0))
+			if (OperatingSystem.IsIOSVersionAtLeast(13) || OperatingSystem.IsMacCatalystVersionAtLeast(13))
 			{
 				deviceTypes = [.. deviceTypes,
 				AVCaptureDeviceType.BuiltInUltraWideCamera,
@@ -491,7 +509,7 @@ namespace ZXing.Net.Maui
 				AVCaptureDeviceType.BuiltInDualWideCamera];
 			}
 
-			if (UIDevice.CurrentDevice.CheckSystemVersion(15, 4))
+			if (OperatingSystem.IsIOSVersionAtLeast(15, 4) || OperatingSystem.IsMacCatalystVersionAtLeast(15, 4))
 			{
 				deviceTypes = [.. deviceTypes,
 				AVCaptureDeviceType.BuiltInLiDarDepthCamera];
